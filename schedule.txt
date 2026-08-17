@@ -1,0 +1,5 @@
+# Время ежедневного запуска (24 часа, HH:MM).
+# Пустые строки и строки с # игнорируются.
+# Установка: python install_schedule.py   (или install_task.bat на Windows)
+# Запуск вручную: python run.py           (или run.bat на Windows)
+08:00

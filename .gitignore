@@ -1,0 +1,8 @@
+.env
+downloads/
+logs/
+.venv/
+__pycache__/
+*.pyc
+*.html
+*_files/
