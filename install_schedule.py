@@ -42,29 +42,36 @@ def runner_command() -> str:
     return f'"{python}" "{script}"'
 
 
+def ps_quote(value: str) -> str:
+    return value.replace("'", "''")
+
+
+def install_windows_task(name: str, time_str: str):
+    python = ps_quote(str(project_python()))
+    script = ps_quote(str(ROOT / "run.py"))
+    task_name = ps_quote(name)
+    command = (
+        "$action = New-ScheduledTaskAction "
+        f"-Execute '{python}' -Argument '\"{script}\"'; "
+        f"$trigger = New-ScheduledTaskTrigger -Daily -At '{time_str}'; "
+        "$settings = New-ScheduledTaskSettingsSet -WakeToRun -StartWhenAvailable; "
+        "Register-ScheduledTask "
+        f"-TaskName '{task_name}' "
+        "-Action $action "
+        "-Trigger $trigger "
+        "-Settings $settings "
+        "-Force | Out-Null"
+    )
+    run_cmd(["powershell", "-NoProfile", "-Command", command])
+
+
 def install_windows(times: list[str]):
     command = runner_command()
     for time_str in times:
         name = f"{TASK_PREFIX}_{time_str.replace(':', '')}"
-        print(f"Windows: создаю задание {name} на {time_str}")
+        print(f"Windows: создаю задание {name} на {time_str} с пробуждением компьютера")
         print(f"  {command}")
-        run_cmd(
-            [
-                "schtasks",
-                "/Create",
-                "/TN",
-                name,
-                "/TR",
-                command,
-                "/SC",
-                "DAILY",
-                "/ST",
-                time_str,
-                "/RL",
-                "LIMITED",
-                "/F",
-            ]
-        )
+        install_windows_task(name, time_str)
     print(f"Готово: {len(times)} заданий. Снять: python install_schedule.py --uninstall")
 
 
