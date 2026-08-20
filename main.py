@@ -2,6 +2,9 @@
 
 import json
 import logging
+import os
+import shutil
+import subprocess
 import time
 import traceback
 from calendar import monthrange
@@ -16,6 +19,7 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
 from config import (
+    BASE_DIR,
     CHROME_PATH,
     DOWNLOAD_DIR,
     DRIVER_PATH,
@@ -72,6 +76,10 @@ class ReportProgressTimeout(Exception):
         super().__init__(f"Отчёт не готов, последний прогресс: {last_pct}%")
 
 
+class DownloadTimeout(Exception):
+    pass
+
+
 def setup_logging() -> Path:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -106,9 +114,13 @@ def dump_debug(driver, stage: str, hint: str = "") -> Path | None:
             logger.warning("Не удалось сохранить скриншот: %s", exc)
             screenshot = None
 
+        try:
+            current_url = driver.current_url
+        except Exception:
+            current_url = "?"
         lines = [
             f"stage: {stage}",
-            f"url: {getattr(driver, 'current_url', '?')}",
+            f"url: {current_url}",
             f"hint: {hint}" if hint else "",
         ]
         try:
@@ -242,6 +254,20 @@ def current_input_dates(driver) -> tuple[str, str]:
 
 def js_click(driver, element):
     driver.execute_script("arguments[0].click();", element)
+
+
+def ensure_window(driver, preferred: str | None = None) -> str:
+    """Возвращает на живое окно: вкладка скачивания часто закрывается сама."""
+    handles = driver.window_handles
+    if not handles:
+        raise RuntimeError("Все окна браузера закрыты")
+    target = preferred if preferred in handles else handles[0]
+    try:
+        if driver.current_window_handle != target:
+            driver.switch_to.window(target)
+    except Exception:
+        driver.switch_to.window(target)
+    return target
 
 
 def pika_mousedown(driver, element):
@@ -775,6 +801,7 @@ def cancel_in_process_report(driver):
 
 def open_stats_page(driver, wait: WebDriverWait):
     logger.info("Открываем статистику через get")
+    ensure_window(driver)
     driver.get(STATS_URL)
     if driver.find_elements(By.ID, "username"):
         logger.info("Сессия сбросилась, логинимся снова")
@@ -837,47 +864,151 @@ def wait_download_link(driver, wait: WebDriverWait, start: date, end: date, know
     return link
 
 
-def current_downloads(folder: Path) -> set[str]:
-    return {p.name for p in folder.iterdir() if p.is_file()}
+def chrome_download_dir(final_dir: Path) -> Path:
+    """Chrome плохо качает на UNC (\\\\Server\\...), поэтому сначала локальный диск."""
+    final_dir.mkdir(parents=True, exist_ok=True)
+    raw = str(final_dir)
+    if raw.startswith("\\\\") or raw.startswith("//"):
+        staging = Path.home() / "AppData" / "Local" / "statistic_mail_downloads"
+        staging.mkdir(parents=True, exist_ok=True)
+        return staging
+    return final_dir
 
 
-def wait_for_new_download(folder: Path, before: set[str], timeout: int = 180) -> Path:
+def download_watch_dirs(final_dir: Path) -> list[Path]:
+    dirs = [final_dir, chrome_download_dir(final_dir)]
+    user_downloads = Path.home() / "Downloads"
+    if user_downloads.exists():
+        dirs.append(user_downloads)
+    unique = []
+    seen = set()
+    for folder in dirs:
+        key = str(folder).lower()
+        if key not in seen:
+            seen.add(key)
+            unique.append(folder)
+    return unique
+
+
+def configure_chrome_download(driver, folder: Path):
+    path = str(folder)
+    for command, payload in (
+        ("Page.setDownloadBehavior", {"behavior": "allow", "downloadPath": path}),
+        ("Browser.setDownloadBehavior", {"behavior": "allow", "downloadPath": path, "eventsEnabled": True}),
+    ):
+        try:
+            driver.execute_cdp_cmd(command, payload)
+            logger.info("Папка скачивания Chrome (%s): %s", command, path)
+            return
+        except Exception as exc:
+            logger.debug("%s недоступен: %s", command, exc)
+    logger.warning("Не удалось задать папку скачивания через CDP, полагаемся на prefs")
+
+
+def list_folder_files(folder: Path) -> list[Path]:
+    if not folder.exists():
+        return []
+    try:
+        return [folder / name for name in os.listdir(folder) if (folder / name).is_file()]
+    except OSError as exc:
+        logger.warning("Не удалось прочитать %s: %s", folder, exc)
+        return []
+
+
+def snapshot_files(folders: list[Path]) -> dict[str, tuple[int, float]]:
+    snap = {}
+    for folder in folders:
+        for path in list_folder_files(folder):
+            if path.suffix.lower() in {".crdownload", ".tmp"}:
+                continue
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            snap[str(path).lower()] = (stat.st_size, stat.st_mtime)
+    return snap
+
+
+def wait_for_new_download(folders: list[Path], before: dict[str, tuple[int, float]], timeout: int = 120) -> Path:
     deadline = time.time() + timeout
+    started_at = time.time()
+    last_log = -10
     while time.time() < deadline:
-        crdownloads = list(folder.glob("*.crdownload"))
-        files = [p for p in folder.iterdir() if p.is_file() and p.suffix != ".crdownload"]
-        new_files = [p for p in files if p.name not in before]
-        if new_files and not crdownloads:
-            return max(new_files, key=lambda p: p.stat().st_mtime)
+        elapsed = int(time.time() - started_at)
+        ready = []
+        pending = []
+        for folder in folders:
+            for path in list_folder_files(folder):
+                suffix = path.suffix.lower()
+                if suffix in {".crdownload", ".tmp"}:
+                    if str(path).lower() not in before:
+                        pending.append(path.name)
+                    continue
+                try:
+                    stat = path.stat()
+                except OSError:
+                    continue
+                key = str(path).lower()
+                prev = before.get(key)
+                if prev is None or prev[0] != stat.st_size or abs(prev[1] - stat.st_mtime) > 0.5:
+                    ready.append(path)
+        if elapsed - last_log >= 10:
+            newest = None
+            for folder in folders:
+                files = list_folder_files(folder)
+                if files:
+                    try:
+                        newest = max(files, key=lambda p: p.stat().st_mtime)
+                    except OSError:
+                        pass
+            logger.info(
+                "Ждём файл скачивания... %sс. Новые готовые: %s; незавершённые: %s; самый свежий в папке: %s",
+                elapsed,
+                [p.name for p in ready] or "нет",
+                pending or "нет",
+                f"{newest.name} ({datetime.fromtimestamp(newest.stat().st_mtime):%H:%M:%S})" if newest else "пусто",
+            )
+            last_log = elapsed
+        if ready:
+            newest_ready = max(ready, key=lambda p: p.stat().st_mtime)
+            logger.info("Нашли скачанный файл: %s", newest_ready)
+            return newest_ready
         time.sleep(1)
-    hint = f"Файл отчёта не появился в {folder} за {timeout}с. Уже были: {sorted(before)}"
-    logger.error(hint)
-    raise TimeoutException(hint)
+    raise DownloadTimeout(f"Файл не появился за {timeout}с. Смотрели: {[str(p) for p in folders]}")
+
+
+def place_download(path: Path, final_dir: Path) -> Path:
+    final_dir.mkdir(parents=True, exist_ok=True)
+    target = final_dir / path.name
+    if path.resolve() != target.resolve():
+        shutil.copy2(path, target)
+        logger.info("Файл скопирован в %s", target)
+        return target
+    return path
+
+
+def period_download_link(driver, start: date, end: date):
+    links = driver.find_elements(
+        By.XPATH,
+        report_meta_xpath(start, end) + "//a[contains(@class,'reports__load')]",
+    )
+    return next((el for el in links if el.is_displayed() and el.get_attribute("href")), None)
 
 
 def download_report(driver, link, folder: Path) -> Path:
     href = link.get_attribute("href")
-    logger.info("Шаг 6: скачиваем через новую вкладку: %s", href)
-    before = current_downloads(folder)
+    logger.info("Шаг 6: скачиваем, остаёмся на статистике: %s", href)
+    watch = download_watch_dirs(folder)
+    logger.info("Ищем скачанный файл в: %s", [str(p) for p in watch])
+    before = snapshot_files(watch)
     main_handle = driver.current_window_handle
-    handles_before = set(driver.window_handles)
     driver.execute_script("arguments[0].setAttribute('target', '_blank'); arguments[0].click();", link)
     time.sleep(1)
-    for handle in driver.window_handles:
-        if handle not in handles_before:
-            driver.switch_to.window(handle)
-            url = driver.current_url
-            logger.info("Открылась вкладка: %s", url)
-            if "exception" in url:
-                driver.close()
-                driver.switch_to.window(main_handle)
-                raise RuntimeError(f"Скачивание ушло на ошибку: {url}")
-            driver.close()
-            driver.switch_to.window(main_handle)
-            break
+    ensure_window(driver, main_handle)
     if "exception" in (driver.current_url or ""):
-        raise RuntimeError(f"Текущая вкладка ушла на ошибку: {driver.current_url}")
-    path = wait_for_new_download(folder, before)
+        raise RuntimeError(f"Скачивание ушло на ошибку: {driver.current_url}")
+    path = wait_for_new_download(watch, before)
+    path = place_download(path, folder)
     logger.info("Скачан файл: %s", path.name)
     return path
 
@@ -889,9 +1020,15 @@ def login(driver, wait: WebDriverWait):
     logger.info("Страница статистики загружена, даты в полях: %s — %s", *current_input_dates(driver))
 
 
-def order_one_period(driver, wait: WebDriverWait, start: date, end: date, folder: Path) -> Path:
+def order_one_period(driver, wait: WebDriverWait, start: date, end: date, folder: Path, attempt: int) -> Path:
     known_hrefs = report_download_hrefs(driver, start, end)
     logger.info("Ссылки «Скачать» до заказа: %s", known_hrefs or "нет")
+    if attempt > 1:
+        existing = period_download_link(driver, start, end)
+        if existing:
+            logger.info("Отчёт уже есть в списке, повторно не заказываем, только скачиваем")
+            return download_report(driver, existing, folder)
+
     set_dates(driver, wait, start, end)
     wait_stats_applied(driver, wait, start, end)
     click_create_detailed_report(driver, wait)
@@ -910,9 +1047,12 @@ def process_window(driver, wait: WebDriverWait, start: date, end: date, folder: 
     for attempt in range(1, MAX_PERIOD_ATTEMPTS + 1):
         logger.info("Попытка %s/%s для %s", attempt, MAX_PERIOD_ATTEMPTS, period_id(start, end))
         try:
-            path = order_one_period(driver, wait, start, end, folder)
+            path = order_one_period(driver, wait, start, end, folder, attempt)
             mark_received(start, end, path)
             return
+        except DownloadTimeout as exc:
+            logger.warning("%s — не заказываем заново, пробуем ещё раз скачать", exc)
+            ensure_window(driver)
         except ReportProgressTimeout as exc:
             logger.warning("%s — отменяем и заказываем заново", exc)
             dump_debug(driver, "progress_retry", str(exc))
@@ -935,19 +1075,159 @@ def process_window(driver, wait: WebDriverWait, start: date, end: date, folder: 
 
 def build_driver() -> webdriver.Chrome:
     DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    chrome_dir = chrome_download_dir(DOWNLOAD_DIR)
+    if chrome_dir != DOWNLOAD_DIR:
+        logger.info("Проект на сетевом диске, Chrome качает в %s", chrome_dir)
     chrome_options = webdriver.ChromeOptions()
     chrome_options.binary_location = CHROME_PATH
     chrome_options.add_experimental_option(
         "prefs",
         {
-            "download.default_directory": str(DOWNLOAD_DIR),
+            "download.default_directory": str(chrome_dir),
             "download.prompt_for_download": False,
             "download.directory_upgrade": True,
             "safebrowsing.enabled": True,
         },
     )
     service = Service(executable_path=DRIVER_PATH, log_path=DRIVER_LOG_PATH)
-    return webdriver.Chrome(service=service, options=chrome_options)
+    driver = webdriver.Chrome(service=service, options=chrome_options)
+    configure_chrome_download(driver, chrome_dir)
+    return driver
+
+
+def mapped_dir(path: Path) -> Path:
+    """CMD не умеет UNC как текущую папку — подставляем букву диска, если она смонтирована."""
+    path = path.resolve()
+    if not str(path).startswith("\\\\"):
+        return path
+    for letter in "ZYXWVUTSRQPONMLKJIHGFEDCBA":
+        root = Path(f"{letter}:/")
+        if not root.exists():
+            continue
+        for depth in (2, 3, 1):
+            if len(path.parts) < depth:
+                continue
+            mapped = root / Path(*path.parts[-depth:])
+            if (mapped / "postal_run.bat").exists():
+                logger.info("UNC %s -> диск %s", path, mapped)
+                return mapped
+    return path
+
+
+def postal_run_env() -> dict:
+    """Не передаём venv statistic_mail — иначе postal_run.bat берёт чужой python без psycopg."""
+    env = os.environ.copy()
+    env.pop("VIRTUAL_ENV", None)
+    env.pop("PYTHONHOME", None)
+    env.pop("PYTHONPATH", None)
+    venv_hint = str((BASE_DIR / ".venv").resolve()).lower()
+    path_parts = [
+        part
+        for part in env.get("PATH", "").split(os.pathsep)
+        if part and venv_hint not in part.lower()
+    ]
+    env["PATH"] = os.pathsep.join(path_parts)
+    return env
+
+
+def find_postal_python(parent: Path, env: dict) -> list[str] | None:
+    """Python с pandas/psycopg: локальный .venv, затем py -3, затем python из PATH."""
+    for candidate in (
+        parent / ".venv" / "Scripts" / "python.exe",
+        parent / "venv" / "Scripts" / "python.exe",
+    ):
+        if candidate.exists():
+            return [str(candidate)]
+    probes = (
+        ["py", "-3"],
+        ["python"],
+        ["python3"],
+    )
+    for cmd in probes:
+        try:
+            check = subprocess.run(
+                cmd + ["-c", "import pandas, psycopg, openpyxl, dotenv"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if check.returncode == 0:
+            return cmd
+    return None
+
+
+def start_postal_run():
+    """Запускает process_postal.py / postal_run.bat рядом с папкой statistic_mail."""
+    parent = mapped_dir(BASE_DIR.parent)
+    py_script = parent / "process_postal.py"
+    bat = parent / "postal_run.bat"
+    env = postal_run_env()
+    parent_s = str(parent)
+
+    if py_script.exists():
+        python_cmd = find_postal_python(parent, env)
+        if not python_cmd:
+            logger.error(
+                "Не найден Python с pandas/psycopg/openpyxl/dotenv (venv statistic_mail не подходит). "
+                "Создайте %s\\.venv и установите пакеты, либо добавьте системный Python в PATH.",
+                parent,
+            )
+            return
+        logger.info("Загружаем почтовые реестры: %s %s", " ".join(python_cmd), py_script)
+        completed = subprocess.run(
+            python_cmd + [str(py_script)],
+            cwd=parent_s,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if completed.stdout:
+            for line in completed.stdout.strip().splitlines():
+                logger.info("postal | %s", line)
+        if completed.stderr:
+            for line in completed.stderr.strip().splitlines():
+                logger.error("postal | %s", line)
+        if completed.returncode:
+            logger.error("process_postal.py завершился с кодом %s", completed.returncode)
+        else:
+            logger.info("process_postal.py завершился успешно")
+        return
+
+    if os.name != "nt":
+        sh = parent / "postal_run.sh"
+        if sh.exists():
+            logger.info("Запускаем следующий скрипт: %s", sh)
+            completed = subprocess.run(["bash", str(sh)], cwd=parent_s, env=env)
+            if completed.returncode:
+                logger.error("postal_run завершился с кодом %s", completed.returncode)
+            else:
+                logger.info("postal_run завершился успешно")
+            return
+    if not bat.exists():
+        logger.warning("Рядом с %s нет process_postal.py / postal_run.bat", parent)
+        return
+    logger.info("Запускаем следующий скрипт: %s (папка %s)", bat, parent)
+    completed = subprocess.run(
+        ["cmd", "/c", f'call "{bat}" nopause'],
+        cwd=parent_s,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+    )
+    if completed.stdout:
+        for line in completed.stdout.strip().splitlines():
+            logger.info("postal | %s", line)
+    if completed.stderr:
+        for line in completed.stderr.strip().splitlines():
+            logger.error("postal | %s", line)
+    if completed.returncode:
+        logger.error("postal_run завершился с кодом %s", completed.returncode)
+    else:
+        logger.info("postal_run завершился успешно")
 
 
 def main():
@@ -963,11 +1243,13 @@ def main():
 
     driver = build_driver()
     wait = WebDriverWait(driver, 30)
+    finished_ok = False
     try:
         login(driver, wait)
         for start, end in windows:
             process_window(driver, wait, start, end, DOWNLOAD_DIR)
         logger.info("Все отчёты за сегодня обработаны. Журнал: %s", RECEIVED_LOG)
+        finished_ok = True
     except KeyboardInterrupt:
         logger.warning("Остановлено пользователем")
     except Exception:
@@ -982,6 +1264,8 @@ def main():
         except Exception:
             logger.debug("Браузер уже закрыт")
         logger.info("Браузер закрыт")
+    if finished_ok:
+        start_postal_run()
 
 
 if __name__ == "__main__":

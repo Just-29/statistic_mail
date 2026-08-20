@@ -1,3 +1,4 @@
+# Для запуска скрипта на Windows
 from pathlib import Path
 import sys
 

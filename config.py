@@ -12,7 +12,7 @@ def _resolve_path(value: str | None, default: Path) -> Path:
         return default
     path = Path(os.path.expandvars(value)).expanduser()
     if not path.is_absolute():
-        path = BASE_DIR / path
+        path = (BASE_DIR / path).resolve()
     return path
 
 
